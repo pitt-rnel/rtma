@@ -1,389 +1,182 @@
 #ifndef _MESSAGEMANAGER_H_
 #define _MESSAGEMANAGER_H_
 
-#include "RTMA.h"
-#include "bit_operations.h"
-#include <sys/timeb.h>
-#include <time.h>
-#include "Debug.h"
+// The RTMA message manager.
+//
+// One thread serves every module with non-blocking sockets and select(), as
+// pyrtma's manager does, so no client can hold up the others:
+//
+// - Each connection's bytes are buffered until a whole message has arrived.
+//   A client that sends part of a message and then nothing more for the
+//   stall timeout is dropped.
+// - A message for a module other than a logger is sent whole or not at all:
+//   one whose connection can't take it now misses it, and FAILED_MESSAGE
+//   reports that. What a connection takes of a message is finished later,
+//   when it can take more, so a message is never cut short.
+// - Loggers are waited for, so they miss nothing; with a logger timeout, a
+//   logger that takes no data for that long is dropped.
+// - A module dropped while messages are being sent, because a send failed,
+//   leaves the routing tables at once; its GOODBYE is sent and its socket
+//   closed after the current message.
 
-#ifdef _UNIX_C
-	#include <pthread.h>
-	#include <limits.h> //where PIPE_BUF is located
-#endif
+#include "NonBlockingSocket.h"
 
-class CModuleRecord
-{
-public:
-	MODULE_ID   ModuleID;
-	UPipe       *pModulePipe;
-	short       LoggerStatus;
-	short		DaemonStatus;
-	
-	CModuleRecord( ) {
-		Reset();
-	}
+#include <RTMA.h>
+#include <RTMA_types.h>
 
-	void
-	Reset( void) {
-		ModuleID     = -1;
-		pModulePipe  = NULL;
-		LoggerStatus = 0;
-		DaemonStatus = 0;
-	}
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+typedef std::chrono::steady_clock Clock;
+
+// One client connection: its socket, the bytes received of the message being
+// read, and the bytes still to send.
+struct CConnection {
+  NonBlockingSocket::Socket sock = NonBlockingSocket::kInvalid;
+  std::string addr;
+  uint16_t port = 0;
+
+  std::vector<char> rx; // received bytes not yet handled
+  size_t rx_start = 0;  // first unhandled byte in rx
+  size_t rx_end = 0;    // one past the last received byte
+  Clock::time_point last_rx;
+
+  std::deque<std::string> tx; // bytes still to send, in order
+  size_t tx_offset = 0;       // bytes of tx.front() already sent
+
+  bool closing = false; // dropped; closed at the end of the current round
+  MODULE_ID module_id = -1;
+
+  size_t Buffered() const { return rx_end - rx_start; }
 };
 
-class CListItem
-{
-friend class CList;
-private:
-	CListItem *next;
-	CListItem *prev;
-
+class CModuleRecord {
 public:
-	int data;
-	int flags;
+  MODULE_ID ModuleID = -1;
+  CConnection *conn = NULL;
+  short LoggerStatus = 0;
+  int32_t pid = 0;
+  std::string name;
+  // Message types this module subscribes to, ALL_MESSAGE_TYPES among them. The
+  // routing table holds a module subscribed to ALL_MESSAGE_TYPES under that
+  // type alone.
+  std::unordered_set<MSG_TYPE> subs;
 
-	CListItem( ) {
-		CListItem( 0);
-	}
-	CListItem( int i) {
-		data = i;
-		flags = 0;
-		next = NULL;
-		prev = NULL;
-	}
+  void SetName(const char *src_name) {
+    name.assign(src_name ? src_name : "");
+    if (name.size() > MAX_NAME_LEN - 1)
+      name.resize(MAX_NAME_LEN - 1);
+  }
+
+  bool SubAll() const { return subs.count(ALL_MESSAGE_TYPES) != 0; }
+
+  // HELLO and GOODBYE have the same layout.
+  void Describe(MDF_HELLO *hello) const;
+
+  std::string Label() const;
 };
 
-class CList
-{
-private:
-	CListItem head;
-	CListItem tail;
+// Module IDs subscribed to one message type. The key ALL_MESSAGE_TYPES holds
+// the modules subscribed to every type, which no other key holds.
+typedef std::unordered_set<MODULE_ID> CSubscriberSet;
 
+class CMessageManager {
 public:
+  CMessageManager();
+  ~CMessageManager();
 
-	CList( ) {
-		head.next = &tail;
-		head.prev = NULL;
-		tail.next = NULL;
-		tail.prev = &head;
-	}
+  // Seconds a client may stall partway through sending a message before it
+  // is dropped; negative never drops it.
+  double stall_timeout = 5.0;
+  // Seconds a logger may take no data before it is dropped; negative waits
+  // as long as it takes.
+  double logger_timeout = -1.0;
 
-	~CList( ) {
-		CListItem *item = GetFirstItem();
-		while( item != NULL) {
-			CListItem *next_item = GetNextItem( item);
-			delete item;
-			item = next_item;
-		}
-	}
-
-	void
-	InsertItemBefore( CListItem *new_item, CListItem *item) {
-		new_item->prev = item->prev;
-		new_item->next = item;
-		new_item->prev->next = new_item;
-		item->prev = new_item;
-	}
-
-	void
-	AppendItem( CListItem *item) {
-		InsertItemBefore( item, &tail);
-	}
-
-	void
-	RemoveItem( CListItem *item) {
-		item->prev->next = item->next;
-		item->next->prev = item->prev;
-		delete item;
-	}
-
-	CListItem *
-	GetFirstItem( void) {
-		if( head.next == &tail) return NULL;
-		else return head.next;
-	}
-
-	CListItem *
-	GetNextItem( CListItem *current_item) {
-		if( current_item == NULL) return NULL;
-		if( current_item->next == &tail) return NULL;
-		else return current_item->next;
-	}
-
-	bool
-	DoesItemExist( CListItem *search_item) {
-		CListItem *item = GetFirstItem();
-		while( item != NULL) {			
-			if(item->data == search_item->data) 
-				return true;
-			item = GetNextItem( item);
-		}
-		return false;
-	}
-};
-
-#define SUBSCRIBER_FLAG_PAUSE 0x01
-
-class CSubscriberList : protected CList
-{
-private:
-
-	CListItem *m_CurrentItem;
-
-public:
-
-	CSubscriberList( ) {
-		m_CurrentItem = NULL;
-	}
-
-	void
-	AddSubscriber( MODULE_ID ModuleID) {
-		CListItem *subscriber = new CListItem( ModuleID);
-		AppendItem( subscriber);
-	}
-
-	void
-	RemoveSubscriber( MODULE_ID ModuleID) {
-		CListItem *current_item = GetFirstItem();
-		while( current_item != NULL) {
-			if( current_item->data == ModuleID) {
-				RemoveItem( current_item);
-				break;
-			}
-			current_item = GetNextItem( current_item);
-		}
-	}
-
-	void
-	PauseSubscriber( MODULE_ID ModuleID) {
-		CListItem *current_item = GetFirstItem();
-		while( current_item != NULL) {
-			if( current_item->data == ModuleID) {
-				set_flag_bits( current_item->flags, SUBSCRIBER_FLAG_PAUSE);
-				break;
-			}
-			current_item = GetNextItem( current_item);
-		}
-	}
-
-	void
-	ResumeSubscriber( MODULE_ID ModuleID) {
-		CListItem *current_item = GetFirstItem();
-		while( current_item != NULL) {
-			if( current_item->data == ModuleID) {
-				clear_flag_bits( current_item->flags, SUBSCRIBER_FLAG_PAUSE);
-				break;
-			}
-			current_item = GetNextItem( current_item);
-		}
-	}
-
-	int
-	SubscriptionPaused( void) {
-		int is_paused = 0;
-		if( m_CurrentItem != NULL) {
-			if( check_flag_bits( m_CurrentItem->flags, SUBSCRIBER_FLAG_PAUSE)) {
-				is_paused = 1;
-			}
-		}
-		return is_paused;
-	}
-
-	MODULE_ID
-	GetFirstSubscriber( void) {
-		m_CurrentItem = GetFirstItem();
-		if( m_CurrentItem == NULL) {
-			return -1;
-		} else {
-			return m_CurrentItem->data;
-		}
-	}
-
-	MODULE_ID
-	GetNextSubscriber( void) {
-		m_CurrentItem = GetNextItem( m_CurrentItem);
-		if( m_CurrentItem == NULL) {
-			return -1;
-		} else {
-			return m_CurrentItem->data;
-		}
-	}
-	
-	bool
-	IsSubscribed(MODULE_ID ModuleID){
-		CListItem subscriber = CListItem( ModuleID);
-		return DoesItemExist(&subscriber);
-	}
-
-};
-
-
-class CMessageManager : public UPipeAutoServer
-{
-public:
-
-	CMessageManager( );
-	~CMessageManager( );
-
-	void
-	MainLoop( char *cmd_line_options);
+  // Listens on server_name and serves modules until a fatal error.
+  void MainLoop(const char *server_name);
 
 private:
-	MODULE_ID		m_NextDynamicModIdOffset;
-	CModuleRecord   m_ConnectedModules[MAX_MODULES];
-	CSubscriberList m_SubscribersToMessageType[MAX_MESSAGE_TYPES];
-	CSubscriberList m_EmptySubscriberList;
-	MyCString       m_Version;
-	unsigned short  m_MessageCounts[MAX_MESSAGE_TYPES];
-	int				m_ModulePIDs[MAX_MODULES];
-	time_t  m_LastMessageCount;
-	unsigned short  m_LastMessageCountmsec;
-        #ifdef __unix__
-            struct timeb timebuffer;
-        #else
-            struct _timeb   timebuffer;
-        #endif
+  MyCString m_Version;
+  NonBlockingSocket::Socket m_Listener = NonBlockingSocket::kInvalid;
+  std::vector<std::unique_ptr<CConnection>> m_Connections;
+  std::vector<CConnection *> m_PendingRemovals;
 
-	MODULE_ID GetDynamicModuleId()
-	{
-		for(MODULE_ID id=0; id < (MAX_MODULES - DYN_MOD_ID_START); id++)
-		{
-			MODULE_ID curr_id = m_NextDynamicModIdOffset + DYN_MOD_ID_START;
+  MODULE_ID m_NextDynamicModId;
+  std::unordered_map<MODULE_ID, CModuleRecord> m_ConnectedModules;
+  // Only types with subscribers have an entry.
+  std::unordered_map<MSG_TYPE, CSubscriberSet> m_Subscribers;
 
-			// update offset to next available dynamic module ID
-			m_NextDynamicModIdOffset++;
-			if (m_NextDynamicModIdOffset == MAX_MODULES-DYN_MOD_ID_START)
-				m_NextDynamicModIdOffset = 0;
+  // The event loop.
+  void AcceptConnections();
+  void ReadFrom(CConnection *conn);
+  void HandleBuffered(CConnection *conn);
+  void Flush(CConnection *conn);
+  void DropStalled();
+  void FinishRemovals();
 
-			if (m_ConnectedModules[curr_id].ModuleID != curr_id)
-				return curr_id;
-		}
-		DEBUG_TEXT("CMessageBuffer::GetDynamicModuleId(): All dynamic IDs are in use");
-		return 0;
-	}
+  // Drops a connection: it leaves the routing tables at once, and its
+  // GOODBYE is sent and its socket closed by FinishRemovals(). error says
+  // whether the reason is logged as an error, or as a warning.
+  void Drop(CConnection *conn, const std::string &reason, bool error = true);
 
-	void
-	SendMessageTiming();
-	// Sends timing information to subscribed modules and resets the counter
+  // Handling a message.
+  void HandleMessage(CConnection *conn, CMessage *M);
+  void ProcessMessage(CMessage *M, CConnection *conn, CModuleRecord *src);
+  CModuleRecord *GetRecord(MODULE_ID module_id);
+  CModuleRecord *GetRecord(CConnection *conn);
 
-	void
-	HandleData( UPipe *pClientPipe);
-	// Override of abstract base class method. Gets called whenever data is ready on any input pipe.
+  // Connecting and disconnecting.
+  MODULE_ID GetDynamicModuleId();
+  CModuleRecord *ConnectModule(CConnection *conn, MODULE_ID requested_id,
+                               short logger_status, int32_t pid,
+                               const char *name);
+  void HandleConnect(CMessage *M, CConnection *conn);
+  void HandleConnectV2(CMessage *M, CConnection *conn);
+  void UpdateConnection(CMessage *M, CModuleRecord *mod);
+  void HandleSetName(CMessage *M, CModuleRecord *mod);
+  void HandleModuleReady(CMessage *M, CModuleRecord *mod);
+  void HandleForceDisconnect(CMessage *M);
+  bool ModuleIsConnected(MODULE_ID module_id) const;
 
-	void
-	HandleDisconnect( UPipe *pClientPipe);
-	// Override of virtual base class method to handle unexpected module disconnect cleanly
+  // Subscriptions.
+  MSG_TYPE SubscriptionType(CMessage *M);
+  void DropSubscriber(CModuleRecord *mod, MSG_TYPE message_type);
+  // Takes the module out of the routing table for the type, leaving its
+  // subscription to it.
+  void Unroute(CModuleRecord *mod, MSG_TYPE message_type);
+  void RemoveAllSubscriptions(CModuleRecord *mod);
+  void AddSubscription(CModuleRecord *mod, MSG_TYPE message_type);
+  void RemoveSubscription(CModuleRecord *mod, MSG_TYPE message_type);
+  void GetSubscribers(MSG_TYPE message_type, std::vector<MODULE_ID> &ids) const;
 
-	void
-	ProcessMessage( CMessage *M, UPipe *pSourcePipe);
+  // Sending. Wire() is a message's bytes: its header, then its data.
+  static std::string Wire(CMessage *M);
+  // Sends to a module other than a logger, whole or not at all. Returns
+  // false if its connection can't take the message now.
+  bool TrySend(CModuleRecord *mod, const std::string &wire);
+  // Sends to a logger, waiting until it has taken everything queued for it.
+  void SendToLogger(CModuleRecord *mod, const std::string &wire);
+  // Sends a message from another module, or from the manager, to one
+  // recipient: loggers are waited for, and a module that can't take it is
+  // reported with FAILED_MESSAGE.
+  void Deliver(CModuleRecord *mod, const std::string &wire, CMessage *M);
 
-	void
-	DistributeMessage( CMessage *M);
-	//Forwards the message to all subscribers and Logger modules, without changing the headers
-
-	void
-	DispatchMessage( CMessage *M);
-	//Sends the message to all subscribers and Logger modules, headers specifying the message came from MM
-
-	void
-	DispatchMessage( CMessage *M, MODULE_ID mod_id);
-	//Sends the message only to the specified mod_id and Logger modules, headers specifying the message came from MM
-
-	void
-	DispatchSignal( MSG_TYPE sig);
-	//Sends the signal to all subscribers and Logger modules, headers specifying the signal came from MM
-
-	void
-	DispatchSignal( MSG_TYPE sig, MODULE_ID mod_id);
-	//Sends the signal only to the specified mod_id and Logger modules, headers specifying the message came from MM
-
-	void
-	DispatchMessageToAll( CMessage *M);
-	//Dispatches a message to each connected module (and each Logger module)
-
-	void
-	DispatchSignalToAll( MSG_TYPE sig);
-	//Dispatches a signal to each connected module (and each Logger module)
-
-	MODULE_ID
-	ConnectModule( MODULE_ID module_id, UPipe *pSourcePipe, short logger_status, short daemon_status);
-
-	void
-	DisconnectModule( MODULE_ID module_id);
-
-	void
-	CleanUpModuleRecord( MODULE_ID module_id);
-
-	void
-	ShutdownModule(  MODULE_ID mod_id);
-
-	void
-	ShutdownAllModules( int shutdown_RTMA=1, int shutdown_daemons=1);
-
-	void
-	ShutdownStatusModule( void);
-
-	void 
-	ShutdownLoggerModule( void);
-
-	void
-	AddSubscription( MODULE_ID module_id, MSG_TYPE message_type);
-
-	void
-	RemoveSubscription( MODULE_ID module_id, MSG_TYPE message_type);
-	
-	void
-	PauseSubscription( MODULE_ID mod_id, MSG_TYPE msg_type_to_pause);
-
-	void
-	ResumeSubscription( MODULE_ID mod_id, MSG_TYPE msg_type_to_resume);
-
-	CSubscriberList *
-	GetSubscriberList( MSG_TYPE message_type);
-
-	bool
-	IsModuleSubscribed( MODULE_ID mod_id, MSG_TYPE message_type);
-
-	void
-	SendAcknowledge( MODULE_ID mod_id);
-	
-	int
-	SendMessage( CMessage *m, MODULE_ID mod_id);
-	
-	int
-	SendSignal( MSG_TYPE sig, MODULE_ID dest_mod_id);
-	//dest_mod_id= module id that should be put in dest_mod_id in message header
-
-	int
-	ForwardMessage( CMessage *m, MODULE_ID mod_id);
-
-	int
-	ModuleIsConnected( MODULE_ID mod_id);
-
-	UPipe*
-	GetModPipe( MODULE_ID mod_id);
-
-	int
-	IsDaemon( MODULE_ID mod_id);
-
-	void
-	ReportLoad( void);
-	//sends an MT_MM_LOAD_REPORT message with the load data of all connected modules
-
-	void
-	AskUsageReport( void);
-	//sends MT_MOD_REPORT_USAGE to all connected modules
-
-	void
-	ReportMMStatus( void);
-	//sends MT_MM_STATUS_REPORT message
-
-	void
-	LogFailedMessage( CMessage *m, MODULE_ID mod_id);
-	//sends a message to logger modules indicating that a message failed to be forwarded to one of the modules
+  void DistributeMessage(CMessage *M);
+  // A message from the manager: to its subscribers (dest_mod == NULL), or to
+  // dest_mod and to subscribed loggers.
+  void SendFromManager(CMessage *M, CModuleRecord *dest_mod = NULL);
+  void SendSignal(MSG_TYPE sig, CModuleRecord *dest_mod);
+  void SendAcknowledge(CModuleRecord *mod);
+  void SendHello(CModuleRecord *mod);
+  void SendGoodbye(CModuleRecord *mod);
+  void SendIntroductions(CModuleRecord *dest_mod);
+  void SendFailedMessage(CMessage *M, MODULE_ID dest_mod_id);
 };
-
 
 #endif //_MESSAGEMANAGER_H_
